@@ -39,6 +39,51 @@ static constexpr char smokeTest[] = R"JS(
     })()
 )JS";
 
+static int gFinalizedCount = 0;
+static JSClassRef gVictimClass = nullptr;
+
+static void scrubStack(volatile unsigned depth)
+{
+    volatile unsigned char buf[256];
+    for (unsigned i = 0; i < sizeof(buf); ++i)
+        buf[i] = 0;
+    if (depth > 0)
+        scrubStack(depth - 1);
+}
+
+static bool testGarbageCollect(JSGlobalContextRef context)
+{
+    JSClassDefinition def = kJSClassDefinitionEmpty;
+    def.finalize = [](JSObjectRef obj) {
+        if (auto* count = static_cast<int*>(JSObjectGetPrivate(obj)))
+            ++(*count);
+    };
+    gVictimClass = JSClassCreate(&def);
+    gFinalizedCount = 0;
+
+    JSObjectRef global = JSContextGetGlobalObject(context);
+    JSStringRef name = JSStringCreateWithUTF8CString("__makeVictim");
+    JSObjectRef fn = JSObjectMakeFunctionWithCallback(
+        context, name,
+        [](JSContextRef ctx, JSObjectRef, JSObjectRef, size_t, const JSValueRef[], JSValueRef*) -> JSValueRef {
+            return JSObjectMake(ctx, gVictimClass, &gFinalizedCount);
+        });
+    JSObjectSetProperty(context, global, name, fn, kJSPropertyAttributeNone, nullptr);
+    JSStringRelease(name);
+
+    JSStringRef script = JSStringCreateWithUTF8CString(
+        "(() => { for (let i = 0; i < 64; ++i) __makeVictim(); })()");
+    JSValueRef exception = nullptr;
+    JSEvaluateScript(context, script, nullptr, nullptr, 1, &exception);
+    JSStringRelease(script);
+
+    scrubStack(16);
+    JSGarbageCollect(context);
+    JSClassRelease(gVictimClass);
+    gVictimClass = nullptr;
+    return !exception && gFinalizedCount >= 60;
+}
+
 int main()
 {
     JSGlobalContextRef context = JSGlobalContextCreate(nullptr);
@@ -64,9 +109,12 @@ int main()
         }
     } else if (!passed) {
         std::fprintf(stderr, "Float32Array C API check failed\n");
+    } else if (!testGarbageCollect(context)) {
+        std::fprintf(stderr, "JSGarbageCollect finalizer check failed (finalized=%d)\n", gFinalizedCount);
+        passed = false;
     }
     JSGlobalContextRelease(context);
     if (passed)
-        std::puts("JavaScript, Wasm, Intl, Unicode, and Float32Array checks passed");
+        std::puts("JavaScript, Wasm, Intl, Unicode, Float32Array, and GC checks passed");
     return passed ? 0 : 1;
 }

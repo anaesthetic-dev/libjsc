@@ -109,19 +109,327 @@ def apply_windows_stack_backport(source: Path) -> None:
 
 
 def patch_js_global_context_release(source: Path) -> None:
-    """Ensure JSGlobalContextRelease holds JSLockHolder before releasing the VM."""
+    """Ensure JSGlobalContextRelease holds JSLockHolder and drains RunLoop on teardown."""
     ctx_cpp = source / 'Source/JavaScriptCore/API/JSContextRef.cpp'
     text = ctx_cpp.read_text(encoding='utf-8')
-    target = 'void JSGlobalContextRelease(JSGlobalContextRef ctx)\n{'
-    if target in text and 'JSLockHolder locker(' not in text.split(target, 1)[1][:350]:
-        replacement = (
-            'void JSGlobalContextRelease(JSGlobalContextRef ctx)\n{\n'
-            '    if (!ctx)\n        return;\n'
-            '    JSLockHolder locker(toJS(ctx));'
+    include_anchor = '#include <wtf/text/StringBuilder.h>'
+    if include_anchor not in text:
+        raise RuntimeError(f'Missing include anchor in {ctx_cpp}')
+    if '#include <wtf/RunLoop.h>' not in text:
+        text = text.replace(
+            include_anchor,
+            include_anchor + '\n#include <wtf/FastMalloc.h>\n#include <wtf/RunLoop.h>',
+            1,
         )
-        text = text.replace(target, replacement, 1)
-        ctx_cpp.write_text(text, encoding='utf-8')
-        print('Patched JSGlobalContextRelease with JSLockHolder in JSContextRef.cpp')
+
+    old_group_release = (
+        'void JSContextGroupRelease(JSContextGroupRef group)\n'
+        '{\n'
+        '    VM& vm = *toJS(group);\n\n'
+        '    JSLockHolder locker(&vm);\n'
+        '    vm.derefSuppressingSaferCPPChecking();\n'
+        '}'
+    )
+    new_group_release = (
+        'void JSContextGroupRelease(JSContextGroupRef group)\n'
+        '{\n'
+        '    if (!group)\n'
+        '        return;\n'
+        '    bool shouldCycle = false;\n'
+        '    {\n'
+        '        VM& vm = *toJS(group);\n'
+        '        JSLockHolder locker(&vm);\n'
+        '        shouldCycle = !vm.entryScope && vm.runLoop().isCurrent();\n'
+        '        vm.derefSuppressingSaferCPPChecking();\n'
+        '    }\n'
+        '    if (shouldCycle) {\n'
+        '        WTF::RunLoop::cycle();\n'
+        '        WTF::releaseFastMallocFreeMemory();\n'
+        '    }\n'
+        '}'
+    )
+    if old_group_release in text:
+        text = text.replace(old_group_release, new_group_release, 1)
+    elif 'WTF::releaseFastMallocFreeMemory();' not in text:
+        raise RuntimeError(f'Cannot find JSContextGroupRelease body in {ctx_cpp}')
+
+    old_ctx_release = (
+        'void JSGlobalContextRelease(JSGlobalContextRef ctx)\n'
+        '{\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n\n\n'
+        '    bool protectCountIsZero = vm.heap.unprotect(globalObject);\n'
+        '    if (protectCountIsZero)\n'
+        '        vm.heap.reportAbandonedObjectGraph();\n'
+        '    vm.derefSuppressingSaferCPPChecking();\n'
+        '}'
+    )
+    new_ctx_release = (
+        'void JSGlobalContextRelease(JSGlobalContextRef ctx)\n'
+        '{\n'
+        '    if (!ctx)\n'
+        '        return;\n'
+        '    bool shouldCycle = false;\n'
+        '    {\n'
+        '        JSLockHolder locker(toJS(ctx));\n'
+        '        JSGlobalObject* globalObject = toJS(ctx);\n'
+        '        VM& vm = globalObject->vm();\n'
+        '        shouldCycle = !vm.entryScope && vm.runLoop().isCurrent();\n\n'
+        '        bool protectCountIsZero = vm.heap.unprotect(globalObject);\n'
+        '        if (protectCountIsZero)\n'
+        '            vm.heap.reportAbandonedObjectGraph();\n'
+        '        vm.derefSuppressingSaferCPPChecking();\n'
+        '    }\n'
+        '    if (shouldCycle) {\n'
+        '        WTF::RunLoop::cycle();\n'
+        '        WTF::releaseFastMallocFreeMemory();\n'
+        '    }\n'
+        '}'
+    )
+    if old_ctx_release in text:
+        text = text.replace(old_ctx_release, new_ctx_release, 1)
+    elif 'JSLockHolder locker(toJS(ctx));' not in text:
+        raise RuntimeError(f'Cannot find JSGlobalContextRelease body in {ctx_cpp}')
+
+    ctx_cpp.write_text(text, encoding='utf-8', newline='\n')
+    print('Patched JSContextRef.cpp for locked teardown and RunLoop drain')
+
+
+def patch_c_api_gc_and_runloop(source: Path) -> None:
+    """Make JSGarbageCollect perform synchronous full GC + allocator scavenge and pump RunLoop."""
+    base_cpp = source / 'Source/JavaScriptCore/API/JSBase.cpp'
+    text = base_cpp.read_text(encoding='utf-8')
+    include_anchor = '#include "SourceCode.h"'
+    if include_anchor not in text:
+        raise RuntimeError(f'Missing include anchor in {base_cpp}')
+    if '#include <wtf/RunLoop.h>' not in text:
+        text = text.replace(
+            include_anchor,
+            include_anchor
+            + '\n#include <wtf/FastMalloc.h>\n#include <wtf/MonotonicTime.h>\n#include <wtf/RunLoop.h>',
+            1,
+        )
+
+    helper_anchor = 'JSValueRef JSEvaluateScriptInternal('
+    helper_fn = (
+        'static void cycleRunLoopIfDueFromEval(VM& vm, bool topLevel)\n'
+        '{\n'
+        '    if (!topLevel || vm.entryScope || !vm.runLoop().isCurrent())\n'
+        '        return;\n'
+        '    thread_local WTF::MonotonicTime lastCycle;\n'
+        '    WTF::MonotonicTime now = WTF::MonotonicTime::now();\n'
+        '    if (lastCycle && now - lastCycle < WTF::Seconds(0.1))\n'
+        '        return;\n'
+        '    lastCycle = now;\n'
+        '    WTF::RunLoop::cycle();\n'
+        '}\n\n'
+    )
+    if 'cycleRunLoopIfDueFromEval' not in text:
+        if helper_anchor not in text:
+            raise RuntimeError(f'Missing evaluate anchor in {base_cpp}')
+        text = text.replace(helper_anchor, helper_fn + helper_anchor, 1)
+
+    old_eval = (
+        '    // We keep the lock here\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    JSLockHolder locker(globalObject->vm());\n'
+        '    startingLineNumber = std::max(1, startingLineNumber);\n\n'
+        '    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string()) : URL();\n'
+        '    SourceCode source = makeSource(script->string(), SourceOrigin { sourceURL }, SourceTaintedOrigin::Untainted, sourceURL.string(), TextPosition(OrdinalNumber::fromOneBasedInt(startingLineNumber), OrdinalNumber()));\n\n'
+        '    return JSEvaluateScriptInternal(locker, ctx, thisObject, source, exception);'
+    )
+    new_eval = (
+        '    // We keep the lock here\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n'
+        '    bool topLevel = !vm.entryScope;\n'
+        '    startingLineNumber = std::max(1, startingLineNumber);\n\n'
+        '    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string()) : URL();\n'
+        '    SourceCode source = makeSource(script->string(), SourceOrigin { sourceURL }, SourceTaintedOrigin::Untainted, sourceURL.string(), TextPosition(OrdinalNumber::fromOneBasedInt(startingLineNumber), OrdinalNumber()));\n\n'
+        '    JSValueRef result = JSEvaluateScriptInternal(locker, ctx, thisObject, source, exception);\n'
+        '    cycleRunLoopIfDueFromEval(vm, topLevel);\n'
+        '    return result;'
+    )
+    if old_eval in text:
+        text = text.replace(old_eval, new_eval, 1)
+    elif 'cycleRunLoopIfDueFromEval(vm, topLevel);' not in text:
+        raise RuntimeError(f'Cannot find JSEvaluateScript body in {base_cpp}')
+
+    old_gc = (
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n\n\n'
+        '    vm.heap.reportAbandonedObjectGraph();'
+    )
+    new_gc = (
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    bool shouldCycle = false;\n'
+        '    {\n'
+        '        JSLockHolder locker(vm);\n'
+        '        if (!vm.entryScope && !vm.heap.currentThreadIsDoingGCWork())\n'
+        '            vm.clearLastException();\n'
+        '        if (!vm.heap.currentThreadIsDoingGCWork())\n'
+        '            vm.heap.collectNow(Sync, CollectionScope::Full);\n'
+        '        shouldCycle = !vm.entryScope && vm.runLoop().isCurrent();\n'
+        '    }\n'
+        '    WTF::releaseFastMallocFreeMemory();\n'
+        '    if (shouldCycle)\n'
+        '        WTF::RunLoop::cycle();'
+    )
+    if old_gc in text:
+        text = text.replace(old_gc, new_gc, 1)
+    elif 'WTF::releaseFastMallocFreeMemory();' not in text:
+        raise RuntimeError(f'Cannot find JSGarbageCollect body in {base_cpp}')
+
+    old_sync_debug = (
+        'void JSSynchronousGarbageCollectForDebugging(JSContextRef ctx)\n'
+        '{\n'
+        '    if (!ctx)\n'
+        '        return;\n\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n\n'
+        '    vm.heap.collectNow(Sync, CollectionScope::Full);\n'
+        '}\n\n'
+        'void JSSynchronousEdenCollectForDebugging(JSContextRef ctx)\n'
+        '{\n'
+        '    if (!ctx)\n'
+        '        return;\n\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n\n'
+        '    vm.heap.collectSync(CollectionScope::Eden);\n'
+        '}'
+    )
+    new_sync_debug = (
+        'void JSSynchronousGarbageCollectForDebugging(JSContextRef ctx)\n'
+        '{\n'
+        '    if (!ctx)\n'
+        '        return;\n\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n\n'
+        '    vm.heap.collectNow(Sync, CollectionScope::Full);\n'
+        '}\n\n'
+        'void JSSynchronousEdenCollectForDebugging(JSContextRef ctx)\n'
+        '{\n'
+        '    if (!ctx)\n'
+        '        return;\n\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n\n'
+        '    vm.heap.collectSync(CollectionScope::Eden);\n'
+        '}'
+    )
+    if old_sync_debug in text:
+        text = text.replace(old_sync_debug, new_sync_debug, 1)
+
+    base_cpp.write_text(text, encoding='utf-8', newline='\n')
+
+    obj_cpp = source / 'Source/JavaScriptCore/API/JSObjectRef.cpp'
+    obj_text = obj_cpp.read_text(encoding='utf-8')
+    obj_inc_anchor = '#include "RegExpConstructor.h"'
+    if obj_inc_anchor not in obj_text:
+        raise RuntimeError(f'Missing include anchor in {obj_cpp}')
+    if '#include <wtf/RunLoop.h>' not in obj_text:
+        obj_text = obj_text.replace(
+            obj_inc_anchor,
+            obj_inc_anchor + '\n#include <wtf/MonotonicTime.h>\n#include <wtf/RunLoop.h>',
+            1,
+        )
+
+    call_helper_anchor = 'JSValueRef JSObjectCallAsFunction('
+    call_helper_fn = (
+        'static void cycleRunLoopIfDueFromCall(VM& vm, bool topLevel)\n'
+        '{\n'
+        '    if (!topLevel || vm.entryScope || !vm.runLoop().isCurrent())\n'
+        '        return;\n'
+        '    thread_local WTF::MonotonicTime lastCycle;\n'
+        '    WTF::MonotonicTime now = WTF::MonotonicTime::now();\n'
+        '    if (lastCycle && now - lastCycle < WTF::Seconds(0.1))\n'
+        '        return;\n'
+        '    lastCycle = now;\n'
+        '    WTF::RunLoop::cycle();\n'
+        '}\n\n'
+    )
+    if 'cycleRunLoopIfDueFromCall' not in obj_text:
+        if call_helper_anchor not in obj_text:
+            raise RuntimeError(f'Missing call anchor in {obj_cpp}')
+        obj_text = obj_text.replace(call_helper_anchor, call_helper_fn + call_helper_anchor, 1)
+
+    old_call_fn = (
+        'JSValueRef JSObjectCallAsFunction(JSContextRef ctx, JSObjectRef object, JSObjectRef thisObject, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception)\n'
+        '{\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n'
+        '    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);'
+    )
+    new_call_fn = (
+        'JSValueRef JSObjectCallAsFunction(JSContextRef ctx, JSObjectRef object, JSObjectRef thisObject, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception)\n'
+        '{\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n'
+        '    bool topLevel = !vm.entryScope;\n'
+        '    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);'
+    )
+    old_call_ret = (
+        '    JSValueRef result = toRef(globalObject, profiledCall(globalObject, ProfilingReason::API, jsObject, callData, jsThisObject, argList));\n'
+        '    if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)\n'
+        '        result = nullptr;\n'
+        '    return result;'
+    )
+    new_call_ret = (
+        '    JSValueRef result = toRef(globalObject, profiledCall(globalObject, ProfilingReason::API, jsObject, callData, jsThisObject, argList));\n'
+        '    if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)\n'
+        '        result = nullptr;\n'
+        '    cycleRunLoopIfDueFromCall(vm, topLevel);\n'
+        '    return result;'
+    )
+    if old_call_fn in obj_text and old_call_ret in obj_text:
+        obj_text = obj_text.replace(old_call_fn, new_call_fn, 1)
+        obj_text = obj_text.replace(old_call_ret, new_call_ret, 1)
+    elif 'cycleRunLoopIfDueFromCall(vm, topLevel);' not in obj_text:
+        raise RuntimeError(f'Cannot find JSObjectCallAsFunction body in {obj_cpp}')
+
+    old_ctor_fn = (
+        'JSObjectRef JSObjectCallAsConstructor(JSContextRef ctx, JSObjectRef object, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception)\n'
+        '{\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n'
+        '    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);'
+    )
+    new_ctor_fn = (
+        'JSObjectRef JSObjectCallAsConstructor(JSContextRef ctx, JSObjectRef object, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception)\n'
+        '{\n'
+        '    JSGlobalObject* globalObject = toJS(ctx);\n'
+        '    VM& vm = globalObject->vm();\n'
+        '    JSLockHolder locker(vm);\n'
+        '    bool topLevel = !vm.entryScope;\n'
+        '    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);'
+    )
+    old_ctor_ret = (
+        '    JSObjectRef result = toRef(profiledConstruct(globalObject, ProfilingReason::API, jsObject, constructData, argList));\n'
+        '    if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)\n'
+        '        result = nullptr;\n'
+        '    return result;'
+    )
+    new_ctor_ret = (
+        '    JSObjectRef result = toRef(profiledConstruct(globalObject, ProfilingReason::API, jsObject, constructData, argList));\n'
+        '    if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)\n'
+        '        result = nullptr;\n'
+        '    cycleRunLoopIfDueFromCall(vm, topLevel);\n'
+        '    return result;'
+    )
+    if old_ctor_fn in obj_text and old_ctor_ret in obj_text:
+        obj_text = obj_text.replace(old_ctor_fn, new_ctor_fn, 1)
+        obj_text = obj_text.replace(old_ctor_ret, new_ctor_ret, 1)
+    elif obj_text.count('cycleRunLoopIfDueFromCall(vm, topLevel);') < 2:
+        raise RuntimeError(f'Cannot find JSObjectCallAsConstructor body in {obj_cpp}')
+
+    obj_cpp.write_text(obj_text, encoding='utf-8', newline='\n')
+    print('Patched JSBase.cpp and JSObjectRef.cpp for synchronous GC and RunLoop pumping')
 
 
 def neutralize_windows_declspec_in_internal_macros(source: Path) -> None:
@@ -333,6 +641,7 @@ def main():
     if windows_stack_backport:
         apply_windows_stack_backport(source)
     patch_js_global_context_release(source)
+    patch_c_api_gc_and_runloop(source)
     disable_extractor_lto(source, windows)
 
     if windows:
@@ -351,7 +660,7 @@ def main():
         '-DENABLE_FTL_JIT=ON',
         '-DENABLE_WEBASSEMBLY=ON',
         '-DUSE_BUN_JSC_ADDITIONS=ON',
-        '-DUSE_BUN_EVENT_LOOP=ON',
+        '-DUSE_BUN_EVENT_LOOP=OFF',
         '-DENABLE_REMOTE_INSPECTOR=OFF',
         '-DENABLE_JSC_GLIB_API=OFF',
         '-DENABLE_API_TESTS=OFF',
