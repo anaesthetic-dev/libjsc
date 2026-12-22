@@ -28,28 +28,19 @@ jobs:
           WEBKIT_REF: ${{ inputs.webkit_ref }}
         shell: bash
         run: |
-          ref="${WEBKIT_REF:-$(cat webkit-ref.txt)}"
+          ref="${WEBKIT_REF:-$(tr -d '\r\n' < webkit-ref.txt)}"
           sha=$(gh api "repos/oven-sh/WebKit/commits/$ref" --jq .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "WebKit: $sha" >> "$GITHUB_STEP_SUMMARY"
 
-  build:
+  build-windows:
     needs: source
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2025
-            platform: windows-x64-md
-          - os: ubuntu-24.04
-            platform: linux-x64-ubuntu24.04
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Preserve LF in WebKit sources
-        if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
       - name: Fetch WebKit
         uses: actions/checkout@v4
@@ -61,29 +52,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build ruby perl bison gperf libicu-dev libxml2-dev
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 21
-          sudo apt-get install -y lld-21 llvm-21
       - name: Windows compiler environment
-        if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
       - name: Windows LLVM
-        if: runner.os == 'Windows'
         uses: KyleMayes/install-llvm-action@v2
         with:
           version: '22.1.8'
           force-url: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe
       - name: Prepare vcpkg binary cache
         id: vcpkg-version
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $revision = git -C "$env:VCPKG_INSTALLATION_ROOT" rev-parse HEAD
@@ -94,13 +73,11 @@ jobs:
           "VCPKG_DEFAULT_BINARY_CACHE=$cache" >> $env:GITHUB_ENV
       - name: Restore ICU binary cache
         id: icu-cache
-        if: runner.os == 'Windows'
         uses: actions/cache/restore@v4
         with:
           path: .cache/vcpkg
           key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg-version.outputs.revision }}-${{ hashFiles('triplets/*.cmake', 'icu/**', 'scripts/prepare_icu_overlay.py') }}
       - name: Build Windows ICU (/MD, Release only)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           python scripts/prepare_icu_overlay.py
@@ -110,43 +87,107 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "ICU_ROOT=$installed/x64-windows" >> $env:GITHUB_ENV
       - name: Save ICU binary cache before building JavaScriptCore
-        if: runner.os == 'Windows' && steps.icu-cache.outputs.cache-hit != 'true'
+        if: steps.icu-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .cache/vcpkg
           key: ${{ steps.icu-cache.outputs.cache-primary-key }}
       - name: Build, check binary size, and package SDK
-        run: python scripts/build.py --source webkit --platform ${{ matrix.platform }} --jobs 2
+        run: python scripts/build.py --source webkit --platform windows-x64-md --jobs 2
       - name: Build SDK consumer
         shell: bash
         run: |
-          sdk="$GITHUB_WORKSPACE/dist/javascriptcore-${{ matrix.platform }}"
+          sdk="$GITHUB_WORKSPACE/dist/javascriptcore-windows-x64-md"
           cmake -S "$sdk/examples" -B consumer -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$sdk"
           cmake --build consumer
       - name: Run SDK smoke test (Windows)
-        if: runner.os == 'Windows'
         env:
           JSC_useConcurrentJIT: 'false'
         shell: pwsh
         run: |
-          $env:PATH = "$env:GITHUB_WORKSPACE/dist/javascriptcore-${{ matrix.platform }}/bin;$env:PATH"
+          $env:PATH = "$env:GITHUB_WORKSPACE/dist/javascriptcore-windows-x64-md/bin;$env:PATH"
           & ./consumer/jsc-example.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: javascriptcore-windows-x64-md
+          path: |
+            dist/*.zip*
+          if-no-files-found: error
+
+  build-linux:
+    needs: source
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux dependencies (Ubuntu 22.04 glibc 2.35 + LLVM 21)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y \
+            ca-certificates curl wget gnupg lsb-release software-properties-common \
+            git make ninja-build binutils zstd ruby perl bison gperf libxml2-dev g++-12
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          ./llvm.sh 21
+          apt-get install -y lld-21 llvm-21
+          rm -f llvm.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CMake >= 3.24
+        run: python -m pip install --no-cache-dir 'cmake>=3.24'
+      - name: Fetch WebKit
+        uses: actions/checkout@v4
+        with:
+          repository: oven-sh/WebKit
+          ref: ${{ needs.source.outputs.sha }}
+          path: webkit
+          fetch-depth: 1
+      - name: Restore Linux static ICU cache
+        id: icu-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/icu-linux
+          key: icu-linux-ubuntu22.04-${{ hashFiles('icu/**', 'scripts/build_linux_icu.py') }}
+      - name: Build static filtered Linux ICU
+        run: |
+          icu_dir="$GITHUB_WORKSPACE/.cache/icu-linux"
+          python scripts/build_linux_icu.py --prefix "$icu_dir" --jobs 2
+          echo "ICU_ROOT=$icu_dir" >> "$GITHUB_ENV"
+      - name: Save Linux static ICU cache
+        if: steps.icu-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/icu-linux
+          key: ${{ steps.icu-cache.outputs.cache-primary-key }}
+      - name: Build, check portability/size, and package SDK
+        run: python scripts/build.py --source webkit --platform linux-x64 --jobs 2
+      - name: Build SDK consumer
+        run: |
+          sdk="$GITHUB_WORKSPACE/dist/javascriptcore-linux-x64"
+          cmake -S "$sdk/examples" -B consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_PREFIX_PATH="$sdk"
+          cmake --build consumer
       - name: Run SDK smoke test (Linux)
-        if: runner.os == 'Linux'
         env:
           JSC_useConcurrentJIT: 'false'
         run: ./consumer/jsc-example
       - uses: actions/upload-artifact@v4
         with:
-          name: javascriptcore-${{ matrix.platform }}
+          name: javascriptcore-linux-x64
           path: |
-            dist/*.zip*
             dist/*.tar.gz*
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build-windows, build-linux]
     runs-on: ubuntu-24.04
     concurrency:
       group: sdk-release

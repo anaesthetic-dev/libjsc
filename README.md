@@ -10,10 +10,10 @@ Prebuilt **JavaScriptCore** C-API shared library SDK for **Windows x64** and **L
   - Compiled with `clang-cl` and **Dynamic CRT (`/MD`)** (`MultiThreadedDLL`)
   - Single DLL for Windows 10/11. ICU and `mimalloc` are statically linked inside `JavaScriptCore.dll`.
   - The bundled ICU profile selects 37 languages in [icu/filters.json](icu/filters.json). Intl uses locale fallback for omitted languages. The profile retains Unicode normalization and properties, and omits dictionary-based word segmentation data and legacy converters.
-- **Linux x64 (`linux-x64-ubuntu24.04`):**
+- **Linux x64 (`linux-x64`):**
   - `lib/libJavaScriptCore.so`
-  - Compiled on Ubuntu 24.04 with `clang-21`, `-fPIC`, and `-ftls-model=global-dynamic`. The library retains its dynamic exports and ships stripped.
-  - Uses system allocator and system ICU (`libicu74`)
+  - Built inside an **Ubuntu 22.04 (`glibc 2.35`)** container with `clang-21`, `-fPIC`, and `-ftls-model=global-dynamic`. The library retains only its C-API dynamic exports (`--version-script`) and ships stripped.
+  - Self-contained across Linux distributions (Ubuntu 22.04+, Debian 12/13+, Arch, Fedora, SteamOS): filtered static ICU (using [icu/filters.json](icu/filters.json)), `libstdc++`, `libgcc`, and `libatomic` are statically linked and hidden inside `libJavaScriptCore.so`. Only core `glibc` libraries (`libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`) are required at runtime.
 - **64-bit JIT and WebAssembly:** Built with `PORT=JSCOnly`, `ENABLE_FTL_JIT=ON`, `ENABLE_WEBASSEMBLY=ON`, and `ENABLE_AOT=0`.
 - **Size optimization:** Both platforms build Release with `NDEBUG`, per-function and per-data sections, and ThinLTO. The LLInt extractors compile as native objects for offlineasm.
 
@@ -55,7 +55,7 @@ int main() {
 
 > **Note (Windows):** Copy `bin/JavaScriptCore.dll` next to your executable (or add `bin/` to `PATH`). No external ICU DLLs are required.
 >
-> **Note (Linux):** Ensure `libicu74` is installed (`sudo apt-get install libicu74` on Ubuntu 24.04).
+> **Note (Linux):** No external `libicu` or `libstdc++` runtime packages are required; any x64 Linux distribution with `glibc >= 2.35` is supported.
 
 ## Building
 
@@ -70,14 +70,16 @@ int main() {
   $env:ICU_ROOT = "$PWD/vcpkg_installed/x64-windows"
   python scripts/build.py --source webkit --platform windows-x64-md --jobs 2
   ```
-- **Linux build:** Use Clang, lld, and LLVM binutils version 21, the system ICU development headers, and the build dependencies listed in the GitHub Actions workflow.
+- **Linux build:** Inside Ubuntu 22.04 (or compatible) with Clang/lld/LLVM 21, `g++-12`, CMake >= 3.24, Ninja, Python 3.12, and the build dependencies listed in the workflow:
   ```sh
   git -c core.autocrlf=false clone https://github.com/oven-sh/WebKit.git webkit
   git -C webkit checkout "$(cat webkit-ref.txt)"
-  python scripts/build.py --source webkit --platform linux-x64-ubuntu24.04 --jobs 2
+  python scripts/build_linux_icu.py --prefix "$PWD/.cache/icu-linux" --jobs 2
+  export ICU_ROOT="$PWD/.cache/icu-linux"
+  python scripts/build.py --source webkit --platform linux-x64 --jobs 2
   ```
 
-Each build checks the linked library before packaging. Windows caps the embedded ICU package at 12 MB. Linux requires the full ELF symbol table to be stripped. `build-info.json` and the GitHub Actions job summary include the resulting sizes. CI also runs the packaged SDK example, which checks hot JavaScript execution, Wasm, Intl, Unicode, and the typed-array C API.
+Each build checks the linked library before packaging. Both Windows and Linux cap the embedded ICU package at 12 MB. Linux also requires `.symtab` to be stripped, `DT_NEEDED` to contain only core `glibc` libraries, and max `GLIBC` symbol version `<= 2.35`. `build-info.json` and the GitHub Actions job summary include the resulting sizes. CI also runs the packaged SDK example, which checks hot JavaScript execution, Wasm, Intl, Unicode, typed-array C API, and GC finalizers.
 
 ## License
 

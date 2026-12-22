@@ -594,8 +594,17 @@ def link_shared_library(
                     raise RuntimeError(f'Missing static archive: {lib.name}')
                 static_libs[i] = found[0]
 
+        icu_libs = []
+        for name in ('libicui18n.a', 'libicuuc.a', 'libicudata.a'):
+            lib = icu / 'lib' / name
+            if not lib.is_file():
+                raise RuntimeError(f'Missing static ICU archive: {lib}')
+            icu_libs.append(lib)
+
         so_out = sdk / 'lib/libJavaScriptCore.so'
         u_flags = [f'-Wl,-u,{symbol.name}' for symbol in exports]
+        # Static ICU, libstdc++, libgcc, and libatomic stay private under the
+        # version script so the shared library only depends on core glibc libs.
         run(
             'clang++-21', '-shared', '-fuse-ld=lld-21', '-Os', '-flto=thin',
             '-o', so_out,
@@ -604,10 +613,11 @@ def link_shared_library(
             '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,--thinlto-jobs=2', '-Wl,-s',
             *u_flags,
             '-Wl,--start-group',
-            shim_o, *static_libs,
+            shim_o, *static_libs, *icu_libs,
             '-Wl,--end-group',
-            '-licui18n', '-licuuc', '-licudata',
-            '-lpthread', '-ldl', '-lm', '-latomic', '-lstdc++', '-lgcc_s',
+            '-static-libstdc++', '-static-libgcc',
+            '-Wl,-Bstatic', '-latomic', '-Wl,-Bdynamic',
+            '-lpthread', '-ldl', '-lm',
         )
         return so_out
 
@@ -669,9 +679,8 @@ def main():
         '-DENABLE_LTO=OFF',
         '-DUSE_THIN_ARCHIVES=OFF',
     ]
-    icu = None
+    icu = Path(os.environ['ICU_ROOT']).resolve()
     if windows:
-        icu = Path(os.environ['ICU_ROOT']).resolve()
         flags += [
             '-DCMAKE_C_COMPILER=clang-cl',
             '-DCMAKE_CXX_COMPILER=clang-cl',
@@ -694,8 +703,10 @@ def main():
             '-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-21 -Wl,--thinlto-jobs=2',
             '-DUSE_SYSTEM_MALLOC=ON',
             '-DUSE_MIMALLOC=OFF',
-            '-DCMAKE_C_FLAGS=-DENABLE_AOT=0 -fPIC -ftls-model=global-dynamic',
-            '-DCMAKE_CXX_FLAGS=-DENABLE_AOT=0 -fPIC -ftls-model=global-dynamic',
+            '-DCMAKE_C_FLAGS=-DENABLE_AOT=0 -DU_STATIC_IMPLEMENTATION=1 -fPIC -ftls-model=global-dynamic',
+            '-DCMAKE_CXX_FLAGS=-DENABLE_AOT=0 -DU_STATIC_IMPLEMENTATION=1 -fPIC -ftls-model=global-dynamic',
+            f'-DICU_ROOT={icu}',
+            f'-DCMAKE_PREFIX_PATH={icu}',
         ]
 
     run('cmake', '-S', source, '-B', build, '-G', 'Ninja', *flags)
@@ -723,8 +734,8 @@ def main():
     binary = link_shared_library(windows, source, build, sdk, icu, exports, args.jobs)
     sizes = check_size(binary)
 
-    # No se copian las DLL de ICU.
-    if windows and (icu / 'share/icu').is_dir():
+    # Static ICU is embedded inside the shared library on both platforms.
+    if (icu / 'share/icu').is_dir():
         shutil.copytree(icu / 'share/icu', sdk / 'licenses/icu')
 
     for directory in (source, source / 'Source/JavaScriptCore', source / 'Source/WTF',
@@ -750,7 +761,7 @@ def main():
         'bun_additions': True,
         'system_malloc': not windows,
         'allocator': 'mimalloc' if windows else 'system',
-        'runtime': '/MD' if windows else 'glibc, system ICU (Ubuntu 24.04)',
+        'runtime': '/MD' if windows else 'glibc 2.35+, bundled static ICU, static libstdc++/libgcc/libatomic',
         'cmake_options': flags,
         'exported_symbols': len(exports),
         'sizes': sizes,
