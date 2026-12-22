@@ -130,13 +130,18 @@ jobs:
           apt-get update
           apt-get install -y \
             ca-certificates curl wget gnupg lsb-release software-properties-common \
-            git make ninja-build binutils zstd ruby perl bison gperf libxml2-dev \
+            git make ninja-build binutils xz-utils zstd ruby perl bison gperf libxml2-dev \
             g++-12 python3 python3-pip
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           ./llvm.sh 21
           apt-get install -y lld-21 llvm-21
           rm -f llvm.sh
+          curl -fsSLO https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz
+          echo 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2  node-v22.24.0-linux-x64.tar.xz' | sha256sum -c -
+          tar -xf node-v22.24.0-linux-x64.tar.xz -C /usr/local --strip-components=1
+          rm -f node-v22.24.0-linux-x64.tar.xz
+          node --version
           python3 -m pip install --no-cache-dir 'cmake>=3.24'
       - name: Fetch WebKit
         uses: actions/checkout@v4
