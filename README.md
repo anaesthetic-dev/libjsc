@@ -70,7 +70,7 @@ int main() {
   $env:ICU_ROOT = "$PWD/vcpkg_installed/x64-windows"
   python scripts/build.py --source webkit --platform windows-x64-md --jobs 2
   ```
-- **Linux build:** Inside Ubuntu 22.04 (or compatible) with Clang/lld/LLVM 21, `g++-12`, CMake >= 3.24, Ninja, Python 3.12, and the build dependencies listed in the workflow:
+- **Linux build:** Inside Ubuntu 22.04 (or compatible) with Clang/lld/LLVM 21, `g++-13`, CMake >= 3.24, Ninja, Python 3.10+, and the build dependencies listed in the workflow:
   ```sh
   git -c core.autocrlf=false clone https://github.com/oven-sh/WebKit.git webkit
   git -C webkit checkout "$(cat webkit-ref.txt)"
