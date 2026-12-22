@@ -774,8 +774,11 @@ def main():
         with tarfile.open(archive, 'w:gz') as tar:
             tar.add(sdk, arcname='.')
 
+    digest = hashlib.sha256()
     with archive.open('rb') as stream:
-        checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    checksum = digest.hexdigest()
     Path(str(archive) + '.sha256').write_text(
         f'{checksum}  {archive.name}\n', encoding='ascii')
     print(f'SDK: {archive}')

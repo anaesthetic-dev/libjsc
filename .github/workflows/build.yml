@@ -130,17 +130,14 @@ jobs:
           apt-get update
           apt-get install -y \
             ca-certificates curl wget gnupg lsb-release software-properties-common \
-            git make ninja-build binutils zstd ruby perl bison gperf libxml2-dev g++-12
+            git make ninja-build binutils zstd ruby perl bison gperf libxml2-dev \
+            g++-12 python3 python3-pip
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           ./llvm.sh 21
           apt-get install -y lld-21 llvm-21
           rm -f llvm.sh
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install CMake >= 3.24
-        run: python -m pip install --no-cache-dir 'cmake>=3.24'
+          python3 -m pip install --no-cache-dir 'cmake>=3.24'
       - name: Fetch WebKit
         uses: actions/checkout@v4
         with:
@@ -157,7 +154,7 @@ jobs:
       - name: Build static filtered Linux ICU
         run: |
           icu_dir="$GITHUB_WORKSPACE/.cache/icu-linux"
-          python scripts/build_linux_icu.py --prefix "$icu_dir" --jobs 2
+          python3 scripts/build_linux_icu.py --prefix "$icu_dir" --jobs 2
           echo "ICU_ROOT=$icu_dir" >> "$GITHUB_ENV"
       - name: Save Linux static ICU cache
         if: steps.icu-cache.outputs.cache-hit != 'true'
@@ -166,7 +163,7 @@ jobs:
           path: .cache/icu-linux
           key: ${{ steps.icu-cache.outputs.cache-primary-key }}
       - name: Build, check portability/size, and package SDK
-        run: python scripts/build.py --source webkit --platform linux-x64 --jobs 2
+        run: python3 scripts/build.py --source webkit --platform linux-x64 --jobs 2
       - name: Build SDK consumer
         run: |
           sdk="$GITHUB_WORKSPACE/dist/javascriptcore-linux-x64"
